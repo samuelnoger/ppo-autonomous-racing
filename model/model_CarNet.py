@@ -57,7 +57,7 @@ class CarNet(nn.Module):
         return torch.distributions.Normal(mean, std)
 
 class CarState:
-    def __init__(self, n_cars, n_rays, device, car_length=8.0, car_width=4.0, start_spacing=1.5):
+    def __init__(self, n_cars, n_rays, device, car_length=8.0, car_width=4.0, start_spacing=2.5):
         """Initialize car state for multiple cars.
 
         Args:
@@ -98,21 +98,23 @@ class CarState:
         # Driving direction per car: 1 for forward, -1 for reverse
         self.direction = torch.ones(n_cars, dtype=torch.int64, device=device)
 
+        self.slip_ratio = torch.zeros(n_cars, dtype=torch.float32, device=device)
+
         # Physical properties
-        self.max_speed = 80.0
-        self.accel_rate = 10.0
+        self.norm_speed = 80.0
+        self.top_speed = 45.0
+        self.accel_rate = 8.0
         self.breaking_rate = 20.0
         self.friction = 0.025
         self.drift_factor = 1.0
         self.wheelbase = 6.0
         self.max_steering_angle = math.pi / 4
-        self.max_grip_accel = 25.0
-        self.max_steering_rate = 1.0  
+        self.max_grip_accel = 20.0
+        self.max_steering_rate = 1.0 
         self.enter_threshold = 1.0
-        self.exit_threshold = 0.5
-        self.enter_threshold = 1.0
-        self.exit_threshold = 0.25
+        self.exit_threshold = 0.05
         self.wall_drag = 0.75
+        self.car_drag = 0.9
 
         # grouping id for batch-local interactions. Default single group 0
         self.batch = torch.zeros(n_cars, dtype=torch.long, device=device)
@@ -131,6 +133,8 @@ class CarState:
         self.prev_progress = torch.zeros(n_cars, device=device)
         self.prev_rank = torch.zeros(n_cars, dtype=torch.long, device=device)
         # init timing print removed
+        self.slipstream_boost = torch.ones(n_cars, device=device)
+        self.accel_mult = torch.ones(n_cars, device=device)
 
     def reset(self, track, start_idx=None, random_start=True, force_direction=None):
         device = self.pos.device
@@ -170,7 +174,7 @@ class CarState:
         angle_offset = (torch.rand(n, device=device) - 0.5) * 0.25
         self.angle = base_angle + angle_offset + math.pi * (1 - self.direction) / 2
 
-        start_speed = torch.rand(n, device=device) * (self.max_speed * 0.5)
+        start_speed = torch.rand(n, device=device) * (self.norm_speed * 0.5)
         self.speed.copy_(start_speed)
         self.vel = torch.stack([torch.cos(self.angle), torch.sin(self.angle)], dim=1) * start_speed.unsqueeze(1)
 
@@ -178,6 +182,85 @@ class CarState:
         self.prev_steer.zero_()
         self.was_slipping.zero_()
         self.gates_passed.zero_()
+        self.slip_ratio.zero_()
+
+        return start_indices
+
+    def reset_grid(self, track, group_size=6, force_direction=1, start_speed=0.0):
+        """Place cars in parallel 2-column staggered F1 grids on straight track sections."""
+        device = self.pos.device
+        n = self.n_cars
+        gates = track.gates.to(device)
+
+        # Randomize acceleration multiplier for each car to introduce slight speed variation
+        self.accel_mult = torch.empty(n, device=device).uniform_(0.8, 1.2)
+    
+        # Assign each car to a mini-race group and a grid slot (0 = pole)
+        self.batch = torch.arange(n, device=device) // group_size
+        n_groups = int(self.batch.max().item()) + 1
+        slots = torch.arange(n, device=device) % group_size
+
+        # Shared driving direction per race group
+        if force_direction is not None:
+            group_dir = torch.full((n_groups,), int(force_direction), dtype=torch.long, device=device)
+        else:
+            group_dir = torch.where(
+                torch.rand(n_groups, device=device) < 0.5,
+                torch.ones(n_groups, dtype=torch.long, device=device),
+                -torch.ones(n_groups, dtype=torch.long, device=device),
+            )
+        self.direction = group_dir[self.batch]
+
+        # Pick one valid pole gate per race group (fitting all `group_size` cars)
+        group_gate_idx = torch.empty(n_groups, dtype=torch.long, device=device)
+        for d in (1, -1):
+            mask = group_dir == d
+            if mask.any():
+                valid_gates = self._find_valid_grid_gates(track, group_size, direction=d)
+                picks = torch.randint(0, valid_gates.numel(), (int(mask.sum().item()),), device=device)
+                group_gate_idx[mask] = valid_gates[picks]
+
+        start_indices = group_gate_idx[self.batch]
+    
+        # Gate geometry (matches reset())
+        start_gates = gates[start_indices]
+        start_centers = (start_gates[:, 0:2] + start_gates[:, 2:4]) / 2.0
+        gate_vecs = start_gates[:, 2:4] - start_gates[:, 0:2]
+        gate_lens = gate_vecs.norm(dim=1, keepdim=True) + 1e-9
+        gate_dirs = gate_vecs / gate_lens
+        perp_dirs = torch.stack([-gate_dirs[:, 1], gate_dirs[:, 0]], dim=1)
+        forward_dirs = perp_dirs * self.direction.unsqueeze(1).float()
+    
+        # 2-column staggered F1 grid offsets
+        rows = (slots // 2).float()
+        cols = (slots % 2).float()  # 0 = left column, 1 = right column
+    
+        lateral_sign = torch.where(cols == 0, -1.0, 1.0).unsqueeze(1)
+        lateral_offset = lateral_sign * (track.track_width * 0.2)
+    
+        row_spacing = self.car_length * self.start_spacing
+        back_offset = (rows * row_spacing + cols * 0.5 * self.car_length).unsqueeze(1)
+    
+        self.pos = start_centers + lateral_offset * gate_dirs - back_offset * forward_dirs
+        self.prev_pos = self.pos.clone()
+    
+        # Heading aligned straight down the track
+        base_angle = torch.atan2(gate_vecs[:, 1], gate_vecs[:, 0]) + math.pi / 2
+        self.angle = base_angle + math.pi * (1 - self.direction) / 2
+    
+        # Shared standing (0.0) or rolling start speed
+        self.speed.fill_(float(start_speed))
+        self.vel = torch.stack([torch.cos(self.angle), torch.sin(self.angle)], dim=1) * self.speed.unsqueeze(1)
+    
+        # Reset state & race bookkeeping
+        self.active.fill_(True)
+        self.prev_steer.zero_()
+        self.was_slipping.zero_()
+        self.gates_passed.zero_()
+        self.slipstream_boost.fill_(1.0)
+        self.contact_slowdown.fill_(1.0)
+        self.prev_rank = slots.clone()
+        self.slip_ratio.zero_()
 
         return start_indices
 
@@ -190,128 +273,119 @@ class CarState:
         return self.angle.unsqueeze(1) + self.ray_offsets.unsqueeze(0)
 
     def physics_update(self, steering, accel, dt=0.1, steer_smooth_alpha=None):
-        """Update car physics: steering, acceleration, grip, drift, and position.
+        """Update car physics: steering, acceleration, aero drag, grip, drift, and position.
 
         Args:
             steering: Input steering [-1, 1] from neural network
             accel: Input acceleration [-1, 1] from neural network
             dt: Timestep in seconds (default 0.1)
-            steer_smooth_alpha: Unused (kept for compatibility)
+            steer_smooth_alpha: Steering smoothing factor
         """
-        # Cache physics parameters (local access is faster than self. lookups)
-        accel_rate = self.accel_rate
-        max_speed = self.max_speed
-        friction = self.friction
-        drift_factor = self.drift_factor
-        wheelbase = self.wheelbase
-        max_steering_angle = self.max_steering_angle
-        max_grip_accel = self.max_grip_accel
-        breaking_rate = self.breaking_rate
-
         self.prev_pos = self.pos.clone()
+
         # ============================================================================
         # STEERING: Rate limiting + speed-dependent response
         # ============================================================================
-        steering = steering * (1.0 - steer_smooth_alpha*dt) + self.prev_steer * steer_smooth_alpha*dt
+        steering = steering * (1.0 - steer_smooth_alpha * dt) + self.prev_steer * (steer_smooth_alpha * dt)
         self.prev_steer = steering.clone()
 
         # At high speeds, reduce steering authority (can't turn as sharply)
-        speed_normalized = self.speed / max_speed
-        steering_reduction = 1.0 - 0.95*speed_normalized 
-        effective_max_steering_angle = max_steering_angle * steering_reduction
+        speed_normalized = self.speed / self.norm_speed
+        steering_reduction = 1.0 - 0.95 * speed_normalized
+        effective_max_steering_angle = self.max_steering_angle * steering_reduction
         steering_angle = torch.clamp(steering, -1.0, 1.0) * effective_max_steering_angle
 
         # ============================================================================
-        # SPEED: Acceleration + friction
+        # SPEED: Acceleration + aerodynamic drag
         # ============================================================================
-        # apply slowdown to requested acceleration when in contact
+        # Apply slowdown to requested acceleration when in contact
         accel = accel * self.contact_slowdown
+        self.contact_slowdown.fill_(1.0)
 
         accel_mask = (accel >= 0) | (self.speed <= 0)
         brake_mask = (accel < 0) & (self.speed > 0)
-        self.speed[accel_mask] = self.speed[accel_mask] + accel[accel_mask] * accel_rate * dt
-        self.speed[brake_mask] = self.speed[brake_mask] + accel[brake_mask] * breaking_rate * dt
+        self.speed[accel_mask] = (
+            self.speed[accel_mask]
+            + accel[accel_mask] * self.accel_rate * self.accel_mult[accel_mask] * dt
+        )
+        self.speed[brake_mask] = self.speed[brake_mask] + accel[brake_mask] * self.breaking_rate * dt
 
-        self.speed = self.speed * (1.0 - friction * dt)
-        self.speed = torch.clamp(self.speed, -max_speed, max_speed)
+        # Quadratic aero drag: auto-calibrated so clean air tops out smoothly at self.top_speed
+        c_d = self.accel_rate / (self.top_speed ** 2)
+        drag_mult = 1.0 / self.slipstream_boost  # 1.0 in clean air, <1.0 while drafting
+        aero_drag = c_d * drag_mult * self.speed * self.speed.abs()
+
+        self.speed = self.speed - aero_drag * dt
+        self.speed = self.speed * (1.0 - self.friction * dt)
+        self.speed = torch.clamp(self.speed, -self.top_speed, self.norm_speed)
 
         # ============================================================================
         # TURNING: Ackermann steering kinematics
         # ============================================================================
-        # Turning radius from steering angle: r = wheelbase / tan(angle)
-        turning_radius = wheelbase / torch.tan(steering_angle.abs())
-        # Angular velocity: ω = v / r (how fast the car rotates)
+        turning_radius = self.wheelbase / torch.tan(steering_angle.abs())
         steering_sign = torch.sign(steering_angle)
         steering_sign = torch.where(steering_sign == 0, torch.ones_like(steering_sign), steering_sign)
         angular_velocity = (self.speed / (turning_radius + 1e-6)) * steering_sign
-        # Update heading angle
         self.angle = self.angle + angular_velocity * dt
-        
-        # Current velocity direction
+
         heading = torch.stack([torch.cos(self.angle), torch.sin(self.angle)], dim=1)
-        ideal_velocity = heading * self.speed.unsqueeze(1)
 
         # ============================================================================
         # GRIP & DRIFTING: Apply sliding when centrifugal force exceeds grip
         # ============================================================================
-        # Required centripetal acceleration to maintain turn at current speed
         centripetal_accel = (self.speed ** 2) / (turning_radius.abs() + 1e-6)
 
-        # How much we exceed available grip (0 = no slip, >1 = heavy slip)
-        slip_ratio = torch.clamp(centripetal_accel / max_grip_accel, 0.0, 2.0)
+        slip_ratio = torch.clamp(centripetal_accel / self.max_grip_accel, 0.0, 2.0)
+        self.slip_ratio = slip_ratio.detach()
+
         slip_mask = slip_ratio > self.enter_threshold
         fullsteer_mask = slip_ratio <= self.enter_threshold
-        
+
         slip_mask[self.was_slipping] = slip_ratio[self.was_slipping] > self.exit_threshold
         fullsteer_mask[self.was_slipping] = slip_ratio[self.was_slipping] <= self.exit_threshold
 
-        # Speed loss from drifting (lateral friction during oversteer)
         slip_excess = (slip_ratio - 1.0).clamp(min=0.0)
-        drift_friction_factor = 2  # Tunable: higher = more speed loss while drifting
-        self.speed[slip_mask] = self.speed[slip_mask] * (1.0 - slip_excess[slip_mask] * drift_friction_factor * dt)
 
-        # Recompute ideal velocity with the new (lower) speed from drift friction
+        # Kinetic friction: constant decel while sliding, harder when overloaded
+        slide_decel = 0.5 * self.max_grip_accel * (1.0 + 0.5 * slip_excess)
+
+        vel_speed = torch.norm(self.vel, dim=1)
+        scale = (vel_speed - slide_decel * dt).clamp(min=0.0) / (vel_speed + 1e-6)
+        scale = torch.where(slip_mask, scale, torch.ones_like(scale))
+
+        self.vel = self.vel * scale.unsqueeze(1)
+        self.speed = torch.where(slip_mask, (self.speed - slide_decel * dt).clamp(min=0.0), self.speed)
         ideal_velocity = heading * self.speed.unsqueeze(1)
 
         # ============================================================================
         # VELOCITY PROJECTION: When recovering from drift to grip
         # ============================================================================
-        # Detect cars that just recovered grip (were slipping, now have grip)
-        # Must do this BEFORE updating self.vel, so we project the actual drifted velocity
         just_recovered_grip = self.was_slipping & fullsteer_mask
 
         if just_recovered_grip.any():
-            # Project drifting velocity onto heading direction
-            # heading is a unit vector, so we get the component of velocity pointing forward
             vel_drifted = self.vel[just_recovered_grip]
             heading_recovered = heading[just_recovered_grip]
 
-            # Forward component: dot product of velocity with heading direction
-            # If sideways drift (perpendicular to heading): forward_component ≈ 0
-            # If aligned drift: forward_component ≈ ||vel||
             vel_norm = torch.norm(vel_drifted, dim=1, keepdim=True)
             forward_component = (vel_drifted * heading_recovered).sum(dim=1, keepdim=True) / (vel_norm + 1e-6)
             forward_component = torch.clamp(forward_component, 0.0, 1.0)
 
-            # Apply grip recovery penalty: new_velocity = heading * vel_norm * forward_component * penalty
-            grip_recovery_penalty = 0.75
+            grip_recovery_penalty = 0.6
             ideal_velocity[just_recovered_grip] = heading_recovered * vel_norm * forward_component * grip_recovery_penalty
 
-        # Update velocity:
-        # - Within grip: velocity snaps to ideal heading instantly
-        # - While slipping: velocity lags behind heading (smooth drift effect)
-        self.vel[slip_mask] = self.vel[slip_mask]*(1 - drift_factor*dt) + ideal_velocity[slip_mask]*drift_factor*dt
+        # Update velocity: snap to heading when gripping, lag behind when slipping
+        self.vel[slip_mask] = (
+            self.vel[slip_mask] * (1.0 - self.drift_factor * dt)
+            + ideal_velocity[slip_mask] * (self.drift_factor * dt)
+        )
         self.vel[fullsteer_mask] = ideal_velocity[fullsteer_mask]
 
-        # Update slip state for next frame
         self.was_slipping = slip_mask.clone()
 
         # ============================================================================
         # POSITION & SYNC
         # ============================================================================
         self.pos += self.vel * dt
-
-        # Keep self.speed synced with actual velocity magnitude (after all blending)
         self.speed = torch.norm(self.vel, dim=1)
 
     def check_collisions(self, track):
@@ -336,7 +410,6 @@ class CarState:
 
             # reset recorded impacts for this step
             self.last_impacts.zero_()
-            self.contact_slowdown.fill_(1.0)
 
             if penetrating.any():
                 idx_pen = active_idx_all[penetrating]
@@ -390,6 +463,161 @@ class CarState:
                 # Apply wall drag to ALL penetrating cars (including parallel wall-hugging)
                 self.vel[idx_pen] = self.vel[idx_pen] * self.wall_drag
                 self.speed[idx_pen] = torch.norm(self.vel[idx_pen], dim=1)
-                self.contact_slowdown[idx_pen] = self.wall_drag
+                self.contact_slowdown[idx_pen] = torch.clamp(
+                    self.contact_slowdown[idx_pen], max=self.wall_drag
+                )
 
- 
+    def check_car_collisions(self, restitution=0.2, pos_correction=1.0, n_iters=3):
+        """Detect and resolve car-to-car collisions using a 2-circle (front/rear) hull."""
+        device = self.pos.device
+        self.car_impacts = torch.zeros(self.n_cars, device=device)
+        touched = torch.zeros(self.n_cars, dtype=torch.bool, device=device)
+        r = self.car_radius                             # 2.0 (half car_width)
+        min_dist = 2.0 * r                              # 4.0
+        offset = max(0.0, 0.5 * self.car_length - r)    # 2.0 -> covers full 8x4 hull
+
+        heading = torch.stack([torch.cos(self.angle), torch.sin(self.angle)], dim=1)
+
+        for b_id in self.batch.unique():
+            idx = torch.nonzero((self.batch == b_id) & self.active, as_tuple=False).flatten()
+            if idx.numel() < 2:
+                continue
+
+            for _ in range(n_iters):
+                pos_b = self.pos[idx]
+                dists = torch.cdist(pos_b, pos_b)
+                mask = torch.triu(dists < self.car_length, diagonal=1)
+                if not mask.any():
+                    break
+
+                pairs_i, pairs_j = mask.nonzero(as_tuple=True)
+                any_hit = False
+
+                for ii, jj in zip(pairs_i.tolist(), pairs_j.tolist()):
+                    i, j = idx[ii], idx[jj]
+
+                    ci_f = self.pos[i] + heading[i] * offset
+                    ci_r = self.pos[i] - heading[i] * offset
+                    cj_f = self.pos[j] + heading[j] * offset
+                    cj_r = self.pos[j] - heading[j] * offset
+
+                    best_pen = 0.0
+                    best_n = None
+                    for ci in (ci_f, ci_r):
+                        for cj in (cj_f, cj_r):
+                            rij = ci - cj
+                            d = torch.norm(rij)
+                            pen = min_dist - d
+                            if pen > best_pen:
+                                best_pen = pen
+                                best_n = torch.tensor([1.0, 0.0], device=device) if d < 1e-6 else rij / d
+
+                    if best_pen <= 0.0:
+                        continue
+
+                    any_hit = True
+                    touched[i] = True
+                    touched[j] = True
+
+                    corr = (0.5 * best_pen * pos_correction) * best_n
+                    self.pos[i] += corr
+                    self.pos[j] -= corr
+
+                    rel_norm = ((self.vel[i] - self.vel[j]) * best_n).sum()
+                    if rel_norm < 0:
+                        j_imp = -0.5 * (1.0 + restitution) * rel_norm
+                        self.vel[i] += j_imp * best_n
+                        self.vel[j] -= j_imp * best_n
+                        self.car_impacts[i] += j_imp.abs()
+                        self.car_impacts[j] += j_imp.abs()
+
+                if not any_hit:
+                    break
+
+            self.speed[idx] = torch.norm(self.vel[idx], dim=1)
+
+        if touched.any():
+            self.vel[touched] *= self.car_drag
+            self.speed[touched] = torch.norm(self.vel[touched], dim=1)
+            self.contact_slowdown[touched] = torch.clamp(
+                self.contact_slowdown[touched], max=self.car_drag
+            )
+
+    def update_slipstream(self, max_dist=45.0, half_width=6.0, boost=1.40):
+        """Give an acceleration boost to cars tucked closely behind another car."""
+        self.slipstream_boost = torch.clamp(self.slipstream_boost - 0.03, min=1.0)
+        cos_a = torch.cos(self.angle)
+        sin_a = torch.sin(self.angle)
+
+        for b_id in self.batch.unique():
+            idx = torch.nonzero((self.batch == b_id) & self.active, as_tuple=False).flatten()
+            if idx.numel() < 2:
+                continue
+
+            pos_b = self.pos[idx]
+            # Relative vector from car i to car j: (G, G, 2)
+            diff = pos_b.unsqueeze(0) - pos_b.unsqueeze(1)
+            ca, sa = cos_a[idx].unsqueeze(1), sin_a[idx].unsqueeze(1)
+
+            # Rotate into car i's local frame (forward = dx, sideways = dy)
+            dx = diff[..., 0] * ca + diff[..., 1] * sa
+            dy = -diff[..., 0] * sa + diff[..., 1] * ca
+
+            # Car j is directly ahead of car i within the slipstream box
+            in_draft = (dx > self.car_length) & (dx < max_dist) & (dy.abs() < half_width)
+            in_draft.fill_diagonal_(False)
+
+            # Only grant boost if moving (prevents drafting off a stopped car)
+            has_draft = in_draft.any(dim=1) & (self.speed[idx] > 10.0)
+            self.slipstream_boost[idx[has_draft]] = boost
+
+
+    def _find_valid_grid_gates(self, track, group_size, direction, margin=1.5, ahead_clearance=15.0):
+        """Return gate indices where the full grid footprint fits inside the track without crossing a wall."""
+        device = self.pos.device
+        gates = track.gates.to(device)
+        n_gates = gates.shape[0]
+
+        centers = (gates[:, 0:2] + gates[:, 2:4]) / 2.0
+        gate_vecs = gates[:, 2:4] - gates[:, 0:2]
+        gate_dirs = gate_vecs / (gate_vecs.norm(dim=1, keepdim=True) + 1e-9)
+        perp_dirs = torch.stack([-gate_dirs[:, 1], gate_dirs[:, 0]], dim=1)
+        forward_dirs = perp_dirs * float(direction)
+
+        # Total longitudinal span: from `ahead_clearance` in front of pole to rear of last car
+        last_slot = group_size - 1
+        max_back = (
+            (last_slot // 2) * (self.car_length * self.start_spacing)
+            + (last_slot % 2) * 0.5 * self.car_length
+            + 0.5 * self.car_length
+        )
+        n_steps = max(2, int(math.ceil((max_back + ahead_clearance) / 2.0)) + 1)
+        # Positive = behind pole, negative = ahead of pole
+        long_offsets = torch.linspace(-ahead_clearance, max_back, n_steps, device=device)
+
+        # Check both left and right grid columns
+        lat_offsets = torch.tensor([-1.0, 1.0], device=device) * (track.track_width * 0.2)
+
+        # Shape: (G, 2, S, 2)
+        cand_pos = (
+            centers[:, None, None, :]
+            + lat_offsets[None, :, None, None] * gate_dirs[:, None, None, :]
+            - long_offsets[None, None, :, None] * forward_dirs[:, None, None, :]
+        )
+
+        # Reject any sample that goes out of canvas bounds or too close to a wall
+        in_bounds = (
+            (cand_pos[..., 0] >= 0.0) & (cand_pos[..., 0] <= track.w - 1)
+            & (cand_pos[..., 1] >= 0.0) & (cand_pos[..., 1] <= track.h - 1)
+        )
+        dists = track._sample_distance_field_bilinear(cand_pos.reshape(-1, 2)).to(device)
+        dists = dists.reshape(n_gates, 2, n_steps)
+        dists = torch.where(in_bounds, dists, torch.zeros_like(dists))
+
+        min_clearance = dists.amin(dim=(1, 2))
+        valid = torch.nonzero(min_clearance >= (self.car_radius + margin), as_tuple=False).flatten()
+        if valid.numel() == 0:
+            best = min_clearance.argmax().unsqueeze(0)
+            print(f"[reset_grid] Warning: no straight fits {group_size} cars cleanly; using best gate {best.item()}.")
+            return best
+        return valid

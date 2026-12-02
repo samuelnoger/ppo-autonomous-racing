@@ -14,8 +14,9 @@ def main():
     parser = args_nn()
     args = parser.parse_args()
 
-    # Auto-compute single-car input_dim: rays + speed(1) + curvatures(6) + distances(3)
-    args.input_dim = args.n_rays + 10
+
+    # Auto-compute single-car input_dim: rays + speed(1) + curvatures(6) + distances(3) + opponents(8)
+    args.input_dim = args.n_rays + 18
 
     with open("config.json", "w") as f:
         json.dump(vars(args), f, indent=2)
@@ -60,6 +61,8 @@ def main():
     if args.load and os.path.exists(args.load):
         print(f"Loading model weights from {args.load}...")
         load_checkpoint_tolerant(args.load, model, optimizer=None, device=device, verbose=True)
+        if args.mode == "race":
+            model.log_std.data.fill_(-2.8)
     else:
         print("Starting fresh.")
 
@@ -73,6 +76,8 @@ def main():
         model=model,
         track=track_pool[0],
         optimizer=optimizer,
+        mode=args.mode,
+        group_size=args.group_size,
         device=device,
         checkpoint_path=checkpoint_path,
         max_ray_dist=args.max_ray_dist,
@@ -85,7 +90,6 @@ def main():
         device=device,
         car_length=args.car_length,
         car_width=args.car_width,
-        start_spacing=args.start_spacing,
     )
 
     epoch_bar = trange(

@@ -137,12 +137,68 @@ def generate_simple_track(screen_width=1000, screen_height=600,
 
     return centerline
 
+
+def get_opponent_features(cars, n_opponents=2, max_opp_dist=100.0):
+    """Return (N, 4 * n_opponents) relative [dx, dy, dvx, dvy] in each car's local frame."""
+    device = cars.pos.device
+    N = cars.n_cars
+    # Default padding: far away (1.0, 1.0) with zero relative velocity
+    feats = torch.zeros((N, n_opponents, 4), device=device)
+    feats[:, :, 0:2] = 1.0
+
+    if n_opponents == 0 or N < 2:
+        return feats.reshape(N, -1)
+
+    cos_a = torch.cos(cars.angle)
+    sin_a = torch.sin(cars.angle)
+
+    for b_id in cars.batch.unique():
+        idx = torch.nonzero((cars.batch == b_id) & cars.active, as_tuple=False).flatten()
+        G = idx.numel()
+        if G < 2:
+            continue
+
+        pos_b = cars.pos[idx]   # (G, 2)
+        vel_b = cars.vel[idx]   # (G, 2)
+
+        # Pairwise distances (mask self with inf)
+        dists = torch.cdist(pos_b, pos_b)
+        dists.fill_diagonal_(float("inf"))
+
+        k = min(n_opponents, G - 1)
+        near_dists, near_local = torch.topk(dists, k=k, dim=1, largest=False)
+
+        # Relative world-frame pos & vel: opponent - ego
+        dpos = pos_b[near_local] - pos_b.unsqueeze(1)  # (G, k, 2)
+        dvel = vel_b[near_local] - vel_b.unsqueeze(1)  # (G, k, 2)
+
+        # Rotate into ego car's local frame
+        ca = cos_a[idx].unsqueeze(1)
+        sa = sin_a[idx].unsqueeze(1)
+
+        dx = (dpos[..., 0] * ca + dpos[..., 1] * sa) / max_opp_dist
+        dy = (-dpos[..., 0] * sa + dpos[..., 1] * ca) / max_opp_dist
+        dvx = (dvel[..., 0] * ca + dvel[..., 1] * sa) / cars.norm_speed
+        dvy = (-dvel[..., 0] * sa + dvel[..., 1] * ca) / cars.norm_speed
+
+        in_range = near_dists < max_opp_dist
+        local_feats = torch.stack([
+            torch.where(in_range, dx.clamp(-1.0, 1.0), torch.ones_like(dx)),
+            torch.where(in_range, dy.clamp(-1.0, 1.0), torch.ones_like(dy)),
+            torch.where(in_range, dvx.clamp(-1.0, 1.0), torch.zeros_like(dvx)),
+            torch.where(in_range, dvy.clamp(-1.0, 1.0), torch.zeros_like(dvy)),
+        ], dim=-1)
+
+        feats[idx, :k, :] = local_feats
+
+    return feats.reshape(N, -1)
+
 def get_inputs(cars, track, gates_tensor, gate_indices, max_ray_dist):
     ray_angles = cars.ray_angles
     ray_dists_original = track.get_lines_along_rays(cars.pos, ray_angles, max_ray_dist)
     ray_dists = ray_dists_original / max_ray_dist
 
-    speed_input = cars.speed.unsqueeze(1) / cars.max_speed
+    speed_input = cars.speed.unsqueeze(1) / cars.norm_speed
 
     car_heading_x = torch.cos(cars.angle)
     car_heading_y = torch.sin(cars.angle)
@@ -169,7 +225,8 @@ def get_inputs(cars, track, gates_tensor, gate_indices, max_ray_dist):
         curvatures.append(cos_curv.unsqueeze(1))
         curvatures.append(sin_curv.unsqueeze(1))
 
-    inputs = torch.cat([ray_dists, speed_input, *curvatures, *distances], dim=1)
+    opp_feats = get_opponent_features(cars, n_opponents=2, max_opp_dist=100.0)
+    inputs = torch.cat([ray_dists, speed_input, *curvatures, *distances, opp_feats], dim=1)
     inputs[~cars.active] = 0.0
     return inputs, ray_dists_original
 
@@ -203,112 +260,6 @@ def line_intersection(line1, line2):
     px = torch.where(mask, px, torch.full_like(px, float("nan")))
     py = torch.where(mask, py, torch.full_like(py, float("nan")))
     return torch.stack([px, py], dim=-1)
-
-
-def detect_pairwise_collisions(positions, radii=None):
-    """Detect overlapping pairs among positions.
-
-    positions: (N,2) tensor
-    radii: None or (N,) tensor (if None, assume zeros)
-
-    Returns: list of (i,j) pairs where i<j and overlap occurs
-    """
-    device = positions.device
-    N = positions.shape[0]
-    if N < 2:
-        return []
-    if radii is None:
-        radii = torch.zeros(N, device=device)
-
-    # vectorized: compute full pairwise distances and compare to sum of radii
-    dists = torch.cdist(positions, positions)
-    # Create matrix of pairwise radii sums
-    rsum = radii.unsqueeze(0) + radii.unsqueeze(1)
-    # consider only upper-triangle (i<j)
-    mask = torch.triu(dists < rsum, diagonal=1)
-    if not mask.any():
-        return []
-    idx_i, idx_j = mask.nonzero(as_tuple=True)
-    # Return list of Python tuples for backward compatibility
-    return list(zip(idx_i.tolist(), idx_j.tolist()))
-
-
-def resolve_pairwise_collisions(positions, velocities, radii=None, masses=None, restitution=0.3, pos_correction=0.5):
-    """Resolve pairwise collisions in-place and return updated positions, velocities, and impact magnitudes.
-
-    - positions: (N,2) tensor
-    - velocities: (N,2) tensor
-    - radii: (N,) tensor or None
-    - masses: (N,) tensor or None (defaults to ones)
-    - restitution: coefficient of restitution (0..1)
-    - pos_correction: fraction of penetration to correct by
-
-    Returns: (positions, velocities, impact_magnitudes)
-    impact_magnitudes: (N,) tensor with sum of absolute impulses applied to each body
-    """
-    device = positions.device
-    N = positions.shape[0]
-    if N < 2:
-        return positions, velocities, torch.zeros(N, device=device)
-    if radii is None:
-        radii = torch.zeros(N, device=device)
-    if masses is None:
-        masses = torch.ones(N, device=device)
-
-    impact = torch.zeros(N, device=device)
-
-    pairs = detect_pairwise_collisions(positions, radii)
-    for (i, j) in pairs:
-        pi = positions[i]
-        pj = positions[j]
-        vi = velocities[i]
-        vj = velocities[j]
-        rij = pi - pj
-        dist = torch.norm(rij)
-        if dist.item() < 1e-6:
-            # jitter to avoid zero division
-            n = torch.tensor([1.0, 0.0], device=device)
-            dist = torch.tensor(1e-3, device=device)
-        else:
-            n = rij / dist
-
-        # penetration depth
-        pen = (radii[i] + radii[j]) - dist
-        if pen > 0:
-            # positional correction (proportional to inverse masses)
-            inv_m1 = 1.0 / (masses[i] + 1e-6)
-            inv_m2 = 1.0 / (masses[j] + 1e-6)
-            total_inv = inv_m1 + inv_m2
-            if total_inv > 0:
-                corr_i = (pen * pos_correction) * (inv_m1 / total_inv) * n
-                corr_j = -(pen * pos_correction) * (inv_m2 / total_inv) * n
-                positions[i] = positions[i] + corr_i
-                positions[j] = positions[j] + corr_j
-
-        # relative velocity along normal
-        rel_v = (vi - vj)
-        rel_norm = (rel_v * n).sum()
-        # If moving apart skip impulse
-        if rel_norm > 0:
-            continue
-
-        # impulse scalar
-        inv_m1 = 1.0 / (masses[i] + 1e-6)
-        inv_m2 = 1.0 / (masses[j] + 1e-6)
-        j_impulse = -(1.0 + restitution) * rel_norm / (inv_m1 + inv_m2)
-
-        # apply impulses
-        vi = vi + (j_impulse * n) * inv_m1
-        vj = vj - (j_impulse * n) * inv_m2
-
-        velocities[i] = vi
-        velocities[j] = vj
-
-        impact[i] += j_impulse.abs()
-        impact[j] += j_impulse.abs()
-
-    return positions, velocities, impact
-
 
 
 def rotate_track(track_coords):
@@ -404,6 +355,7 @@ def load_checkpoint_tolerant(checkpoint_path, model, optimizer=None, scheduler=N
                 tgt.copy_(v)
                 loaded.append(k)
             else:
+                tgt.zero_()  # <-- Add this line here
                 # copy overlapping leading slices where possible
                 slices = tuple(slice(0, min(s, t)) for s, t in zip(v.shape, tgt.shape))
                 tgt[slices].copy_(v[slices])

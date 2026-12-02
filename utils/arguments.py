@@ -32,6 +32,8 @@ def args_nn():
     parser.add_argument("--start_spacing", type=float, default=1.5, help="Longitudinal spacing multiplier")
     parser.add_argument("--max_ray_dist", type=float, default=500.0, help="Maximum ray distance for normalization")
     parser.add_argument("--steer_smooth_alpha", type=float, default=0.8, help="Steering smoothing factor (0 disables smoothing)")
+    parser.add_argument("--mode", type=str, default="solo", choices=["solo", "race"], help="Training mode")
+    parser.add_argument("--group_size", type=int, default=6, help="Cars per mini-race in race mode")
 
     # Output
     parser.add_argument("--save_plot", type=str, default="reward_plot.png", help="Path to save final reward plot")

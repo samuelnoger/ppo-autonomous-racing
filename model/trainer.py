@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 
 from utils import get_inputs, RewardPlotter
+from .rewards import compute_step_reward
 
 
 class PPOTrainer:
@@ -10,6 +11,8 @@ class PPOTrainer:
         model,
         track,
         optimizer,
+        mode="solo",
+        group_size=6,
         device="cpu",
         checkpoint_path="checkpoints/last.pth",
         max_ray_dist=500.0,
@@ -25,6 +28,8 @@ class PPOTrainer:
     ):
         self.model = model
         self.track = track
+        self.mode = mode
+        self.group_size = group_size
         self.optimizer = optimizer
         self.device = device
         self.checkpoint_path = checkpoint_path
@@ -49,43 +54,17 @@ class PPOTrainer:
         self.gate_centers = (self.gates_tensor[:, 0:2] + self.gates_tensor[:, 2:4]) / 2.0
         self.track_name = track.track_name
 
-    def _compute_step_reward(self, cars, gate_indices, last_gate_indices, dt=0.1):
-        """2-term reward: normalized forward progress along centerline + crash penalty."""
-        was_active = cars.active.clone()
-
-        # Tangent vector from last gate center to next gate center
-        p_prev = self.gate_centers[last_gate_indices]
-        p_next = self.gate_centers[gate_indices]
-        tangent = p_next - p_prev
-        tangent = tangent / (tangent.norm(dim=1, keepdim=True) + 1e-6)
-
-        # Forward displacement normalized by max possible step distance
-        displacement = cars.pos - cars.prev_pos
-        forward_dist = (displacement * tangent).sum(dim=1)
-        progress_reward = (forward_dist / (cars.max_speed * dt)) * was_active.float()
-
-        # Positive as soon as the car crosses past p_next along the track direction
-        passed = (((cars.pos - p_next) * tangent).sum(dim=1) >= 0.0) & was_active
-        if passed.any():
-            cars.gates_passed[passed] += 1
-            last_gate_indices[passed] = gate_indices[passed]
-            gate_indices[passed] = (
-                gate_indices[passed] + cars.direction[passed]
-            ) % self.gates_tensor.shape[0]
-
-        # Wall collision check
-        cars.check_collisions(self.track)
-        crashed = was_active & (~cars.active)
-        crash_pen = -self.crash_penalty * crashed.float()
-
-        return progress_reward + crash_pen, crashed
-
     @torch.no_grad()
     def collect_rollout(self, cars, n_steps, random_start=True, both_directions=True):
         force_dir = None if both_directions else 1
-        start_indices = cars.reset(
-            self.track, random_start=random_start, force_direction=force_dir
-        )
+        if self.mode == "race":
+            start_indices = cars.reset_grid(
+                self.track, group_size=self.group_size, force_direction=force_dir
+            )
+        else:
+            start_indices = cars.reset(
+                self.track, random_start=random_start, force_direction=force_dir
+            )
         n_gates = self.gates_tensor.shape[0]
         last_gate_indices = start_indices.clone()
         gate_indices = (start_indices + cars.direction) % n_gates
@@ -109,7 +88,16 @@ class PPOTrainer:
             accel = action[:, 1].clamp(-1.0, 1.0) * active_before.float()
 
             cars.physics_update(steer, accel, dt=0.1, steer_smooth_alpha=self.steer_smooth_alpha)
-            reward, crashed = self._compute_step_reward(cars, gate_indices, last_gate_indices, dt=0.1)
+            reward, crashed = compute_step_reward(
+                self.mode,
+                cars,
+                self.track,
+                self.gate_centers,
+                gate_indices,
+                last_gate_indices,
+                crash_penalty=self.crash_penalty,
+                dt=0.1,
+            )
 
             obs_buf.append(obs)
             act_buf.append(action)
