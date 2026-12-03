@@ -545,7 +545,7 @@ class CarState:
 
     def update_slipstream(self, max_dist=45.0, half_width=6.0, boost=1.40):
         """Give an acceleration boost to cars tucked closely behind another car."""
-        self.slipstream_boost = torch.clamp(self.slipstream_boost - 0.03, min=1.0)
+        self.slipstream_boost = torch.clamp(self.slipstream_boost - 0.01, min=1.0)
         cos_a = torch.cos(self.angle)
         sin_a = torch.sin(self.angle)
 

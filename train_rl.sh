@@ -2,10 +2,10 @@
 
 N_CARS=64
 N_STEPS=1600
-N_EPOCHS=50
-LR=2e-4
+N_EPOCHS=100
+LR=3e-4
 DEVICE="cpu"
-MODE="race"   
+MODE="race"   # "race" for multi-car racing, "solo" for solo driving
 GROUP_SIZE=8
 
 # Stage 1: Base training on procedural tracks
