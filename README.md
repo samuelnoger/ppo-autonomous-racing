@@ -71,6 +71,8 @@ Pass `--track <name>` or `--load <checkpoint>` (or edit `manual_n_cars` in `simu
 * **State encoder:** MLP over normalized speed, upcoming track curvatures, lookahead distances, and relative neighbor observations.
 * **Heads:** Shared MLP trunk feeding a continuous Gaussian policy (`steering`, `accel` in `[-1, 1]` with learnable `log_std`) and a scalar value head `V(s)`.
 
+Car physics and simulation state are implemented by `CarState` in `model/car_state.py`. PPO rollout collection and policy updates are handled by `PPOTrainer` in `train/ppo_trainer.py`.
+
 ## Development Methodology
 
 Core PyTorch boilerplate and network scaffolding were developed with the assistance of AI coding tools. My primary contributions focus on the conceptual design, 2D physics and aerodynamic/drift modeling, reward/PPO tuning, and end-to-end training and evaluation workflows.

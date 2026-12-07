@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from utils import get_inputs, RewardPlotter
-from .rewards import compute_step_reward
+from model.rewards import compute_step_reward
 
 
 class PPOTrainer:

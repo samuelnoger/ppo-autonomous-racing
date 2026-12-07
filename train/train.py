@@ -6,7 +6,7 @@ from tqdm import trange
 
 from track import Track
 from model import CarNet, CarState
-from model.trainer import PPOTrainer
+from train.ppo_trainer import PPOTrainer
 from utils import args_nn, save_checkpoint, load_checkpoint_tolerant
 
 
