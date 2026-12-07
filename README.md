@@ -65,7 +65,7 @@ Pass `--track <name>` or `--load <checkpoint>` (or edit `manual_n_cars` in `simu
 
 ## Architecture
 
-`CarNet` (`model/model_CarNet.py`) is an Actor-Critic network:
+`CarNet` (`model/actor_critic.py`) is an Actor-Critic network:
 
 * **Ray encoder:** 2-layer 1D CNN over normalized wall-distance rays.
 * **State encoder:** MLP over normalized speed, upcoming track curvatures, lookahead distances, and relative neighbor observations.
